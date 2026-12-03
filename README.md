@@ -130,7 +130,14 @@ Argument                 | Type                                | Status   | Defa
 
 #### `throws`
 
-Throws integration errors and if `options.throwError` is set to `true` also throws `ALG_MISMATCH`, `NOT_YET_VALID`, `EXPIRED` or `INVALID_SIGNATURE`.
+Throws integration errors and if `options.throwError` is set to `true` also throws `INVALID_CLAIM`, `NOT_YET_VALID`, `EXPIRED` or `INVALID_SIGNATURE`.
+
+Error               | Thrown if
+------------------- | ---------
+`INVALID_CLAIM`     | `nbf` or `exp` is present but not a number (see [RFC 7519](https://datatracker.ietf.org/doc/html/rfc7519#section-2)).
+`NOT_YET_VALID`     | The current time is before `nbf` (minus `options.clockTolerance`).
+`EXPIRED`           | The current time is at or after `exp` (plus `options.clockTolerance`).
+`INVALID_SIGNATURE` | The signature doesn't match or the token's `alg` header differs from `options.algorithm`.
 
 
 #### `return`
