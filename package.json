@@ -1,21 +1,28 @@
 {
   "name": "@tsndr/cloudflare-worker-jwt",
-  "version": "3.2.4",
+  "version": "4.0.0",
   "description": "A lightweight JWT implementation with ZERO dependencies for Cloudflare Worker",
   "type": "module",
-  "exports": "./index.js",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
   "types": "index.d.ts",
+  "sideEffects": false,
   "files": [
     "index.js",
-    "index.d.ts"
+    "*.d.ts"
   ],
-  "engine": {
+  "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc && esbuild --bundle --target=esnext --platform=neutral --outfile=index.js src/index.ts",
+    "build": "tsc && esbuild --bundle --format=esm --target=esnext --platform=neutral --outfile=index.js src/index.ts",
     "prepack": "npm run build",
-    "test": "vitest"
+    "test": "vitest",
+    "bench": "vitest bench"
   },
   "repository": {
     "type": "git",

@@ -1,59 +1,54 @@
+import { type AlgorithmConfig, type JwtAlgorithm, getAlgorithm } from "./algorithms"
 import {
-    textToUint8Array,
     arrayBufferToBase64Url,
     base64UrlToUint8Array,
+    decodeBase64UrlJson,
+    isPlainObject,
     textToBase64Url,
+    textToUint8Array
+} from "./base64url"
+import {
+    isNumericDate,
+    resolveCurrentTimestamp,
+    validateHeaderClaims,
+    validatePayloadClaims
+} from "./claims"
+import { JwtError, type JwtErrorCode } from "./errors"
+import {
     importKey,
-    decodePayload
-} from "./utils"
+    isJwks,
+    selectJwksCandidates,
+    type JwtJwk,
+    type JwtJwks,
+    type JwtKey,
+    type KeyUsageType
+} from "./keys"
 
-if (typeof crypto === "undefined" || !crypto.subtle)
+export { JwtError, importKey }
+export type { JwtAlgorithm, JwtErrorCode, JwtJwk, JwtJwks, JwtKey, KeyUsageType }
+
+if (typeof crypto === "undefined" || !crypto.subtle) {
     throw new Error("SubtleCrypto not supported!")
-
-/**
- * @typedef JwtAlgorithm
- * @type {"none" | "ES256" | "ES384" | "ES512" | "HS256" | "HS384" | "HS512" | "RS256" | "RS384" | "RS512"}
- */
-export type JwtAlgorithm = "none" | "ES256" | "ES384" | "ES512" | "HS256" | "HS384" | "HS512" | "RS256" | "RS384" | "RS512"
-
-/**
- * @typedef JwtAlgorithms
- */
-export type JwtAlgorithms = {
-    [key: string]: SubtleCryptoImportKeyAlgorithm
 }
 
-/**
- * @typedef JwtHeader
- * @prop {string} [typ] Type
- */
-export type JwtHeader<T = {}> = {
-    /**
-     * Type (default: `"JWT"`)
-     *
-     * @default "JWT"
-     */
+export type JwtHeader<T = Record<string, unknown>> = {
+    /** Type (default: `"JWT"`) */
     typ?: string
 
-    /**
-     * Algorithm (default: `"HS256"`)
-     *
-     * @default "HS256"
-     */
+    /** Algorithm (default: `"HS256"`) */
     alg?: JwtAlgorithm
+
+    /** Key ID */
+    kid?: string
+
+    /** Content Type */
+    cty?: string
+
+    /** Critical header parameters */
+    crit?: string[]
 } & T
 
-/**
- * @typedef JwtPayload
- * @prop {string} [iss] Issuer
- * @prop {string} [sub] Subject
- * @prop {string | string[]} [aud] Audience
- * @prop {string} [exp] Expiration Time
- * @prop {string} [nbf] Not Before
- * @prop {string} [iat] Issued At
- * @prop {string} [jti] JWT ID
- */
-export type JwtPayload<T = { [key: string]: any }> = {
+export type JwtPayload<T = Record<string, unknown>> = {
     /** Issuer */
     iss?: string
 
@@ -63,227 +58,445 @@ export type JwtPayload<T = { [key: string]: any }> = {
     /** Audience */
     aud?: string | string[]
 
-    /** Expiration Time */
+    /** Expiration Time (NumericDate, seconds since epoch) */
     exp?: number
 
-    /** Not Before */
+    /** Not Before (NumericDate, seconds since epoch) */
     nbf?: number
 
-    /** Issued At */
+    /** Issued At (NumericDate, seconds since epoch) */
     iat?: number
 
     /** JWT ID */
     jti?: string
 } & T
 
-/**
- * @typedef JwtOptions
- * @prop {JwtAlgorithm | string} algorithm
- */
 export type JwtOptions = {
-    algorithm?: JwtAlgorithm | string
+    algorithm?: JwtAlgorithm
+    /** Explicitly allow unsecured `"none"` algorithm (default: `false`) */
+    allowNone?: boolean
 }
 
-/**
- * @typedef JwtSignOptions
- * @extends JwtOptions
- * @prop {JwtHeader} [header]
- */
-export type JwtSignOptions<T> = {
+export type JwtSignOptions<T = Record<string, unknown>> = {
     header?: JwtHeader<T>
+
+    /** Relative expiration in seconds from `currentDate` (sets `exp`) */
+    expiresIn?: number
+
+    /** Relative not-before offset in seconds from `currentDate` (sets `nbf`) */
+    notBefore?: number
+
+    /** If `true`, do not automatically set `iat` (default: `false`) */
+    noTimestamp?: boolean
+
+    /** Custom current timestamp (Unix seconds or `Date`) */
+    currentDate?: number | Date
 } & JwtOptions
 
-/**
- * @typedef JwtVerifyOptions
- * @extends JwtOptions
- * @prop {boolean} [throwError=false] If `true` throw error if checks fail. (default: `false`)
- */
 export type JwtVerifyOptions = {
-    /**
-    * Clock tolerance to help with slightly out of sync systems
-    */
+    /** Allowlist of permitted algorithms (cannot be combined with `algorithm`) */
+    algorithms?: readonly JwtAlgorithm[]
+
+    /** Clock tolerance in seconds for `nbf`, `exp`, and `maxTokenAge` checks (default: `0`) */
     clockTolerance?: number
 
-    /**
-     * If `true` throw error if checks fail. (default: `false`)
-     *
-     * @default false
-    */
+    /** If `true`, throw `JwtError` when token verification fails (default: `false`) */
     throwError?: boolean
+
+    /** Expected `iss` (Issuer) claim value(s) */
+    iss?: string | readonly string[]
+
+    /** Expected `sub` (Subject) claim value */
+    sub?: string
+
+    /** Expected `aud` (Audience) claim value(s) */
+    aud?: string | readonly string[]
+
+    /** Expected `jti` (JWT ID) claim value */
+    jti?: string
+
+    /** Expected `typ` header value(s) (case-insensitive, optional `application/` prefix) */
+    typ?: string | readonly string[]
+
+    /** If `true`, reject tokens missing an `exp` claim (default: `false`) */
+    requireExp?: boolean
+
+    /** Maximum permitted token age in seconds based on `iat` */
+    maxTokenAge?: number
+
+    /** Custom current timestamp (Unix seconds or `Date`) */
+    currentDate?: number | Date
+
+    /** Maximum allowed raw token length in characters (optional DoS guard) */
+    maxTokenLength?: number
 } & JwtOptions
 
-/**
- * @typedef JwtData
- * @prop {JwtHeader} header
- * @prop {JwtPayload} payload
- */
-export type JwtData<Payload = {}, Header = {}> = {
+export type JwtKeyResolver = (
+    header: JwtHeader<Record<string, unknown>>,
+    token: string
+) => JwtKey | JwtJwks | null | undefined | Promise<JwtKey | JwtJwks | null | undefined>
+
+export type JwtVerifyKey = JwtKey | JwtJwks | JwtKeyResolver
+
+export type JwtData<Payload = Record<string, unknown>, Header = Record<string, unknown>> = {
     header: JwtHeader<Header>
     payload: JwtPayload<Payload>
 }
 
-const algorithms: JwtAlgorithms = {
-    none:  { name: "none" },
-    ES256: { name: "ECDSA", namedCurve: "P-256", hash: { name: "SHA-256" } },
-    ES384: { name: "ECDSA", namedCurve: "P-384", hash: { name: "SHA-384" } },
-    ES512: { name: "ECDSA", namedCurve: "P-521", hash: { name: "SHA-512" } },
-    HS256: { name: "HMAC", hash: { name: "SHA-256" } },
-    HS384: { name: "HMAC", hash: { name: "SHA-384" } },
-    HS512: { name: "HMAC", hash: { name: "SHA-512" } },
-    RS256: { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-256" } },
-    RS384: { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-384" } },
-    RS512: { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-512" } }
+function splitToken(token: string): [string, string, string] {
+    const firstDot = token.indexOf(".")
+    if (firstDot <= 0) {
+        throw new JwtError("INVALID_TOKEN", "Token must consist of 3 parts")
+    }
+    const secondDot = token.indexOf(".", firstDot + 1)
+    if (secondDot === -1 || secondDot === firstDot + 1) {
+        throw new JwtError("INVALID_TOKEN", "Token must consist of 3 parts")
+    }
+    if (token.indexOf(".", secondDot + 1) !== -1) {
+        throw new JwtError("INVALID_TOKEN", "Token must consist of 3 parts")
+    }
+    return [
+        token.slice(0, firstDot),
+        token.slice(firstDot + 1, secondDot),
+        token.slice(secondDot + 1)
+    ]
 }
 
-/**
- * Checks if a claim value is a valid NumericDate (RFC 7519, section 2)
- */
-function isNumericDate(value: unknown): value is number {
-    return typeof value === "number" && Number.isFinite(value)
-}
+function resolveAllowedAlgorithms(
+    algorithm: JwtAlgorithm | undefined,
+    algorithms: readonly JwtAlgorithm[] | undefined
+): AlgorithmConfig[] {
+    if (algorithm !== undefined && algorithms !== undefined) {
+        throw new Error("options.algorithm and options.algorithms cannot both be specified")
+    }
 
-/**
- * Signs a payload and returns the token
- *
- * @param payload The payload object. To use `nbf` (Not Before) and/or `exp` (Expiration Time) add `nbf` and/or `exp` to the payload.
- * @param secret A string which is used to sign the payload.
- * @param [options={ algorithm: "HS256", header: { typ: "JWT" } }] The options object or the algorithm.
- * @throws If there's a validation issue, e.g. if `nbf` or `exp` is set but not a finite number.
- * @returns Returns token as a `string`.
- */
-export async function sign<Payload = {}, Header = {}>(payload: JwtPayload<Payload>, secret: string | JsonWebKeyWithKid | CryptoKey | undefined, options: JwtSignOptions<Header> | JwtAlgorithm = "HS256"): Promise<string> {
-    if (typeof options === "string")
-        options = { algorithm: options }
+    if (algorithms !== undefined) {
+        if (!Array.isArray(algorithms) || algorithms.length === 0) {
+            throw new Error("options.algorithms must be a non-empty array")
+        }
+        const resolved: AlgorithmConfig[] = []
+        for (let i = 0; i < algorithms.length; i++) {
+            const name = algorithms[i]
+            if (typeof name !== "string") {
+                throw new Error("options.algorithms entries must be strings")
+            }
+            const cfg = getAlgorithm(name)
+            if (!cfg) {
+                throw new Error(`algorithm "${name}" not found`)
+            }
+            resolved.push(cfg)
+        }
+        return resolved
+    }
 
-    options = { algorithm: "HS256", header: { typ: "JWT", ...(options.header ?? {}) } as JwtHeader<Header>, ...options }
-
-    if (!payload || typeof payload !== "object")
-        throw new Error("payload must be an object")
-
-    if (payload.nbf !== undefined && !isNumericDate(payload.nbf))
-        throw new Error("payload.nbf must be a finite number")
-
-    if (payload.exp !== undefined && !isNumericDate(payload.exp))
-        throw new Error("payload.exp must be a finite number")
-
-    if (options.algorithm !== "none" && (!secret || (typeof secret !== "string" && typeof secret !== "object")))
-        throw new Error("secret must be a string, a JWK object or a CryptoKey object")
-
-    if (typeof options.algorithm !== "string")
+    const algName = algorithm !== undefined ? algorithm : "HS256"
+    if (typeof algName !== "string") {
         throw new Error("options.algorithm must be a string")
-
-    const algorithm: SubtleCryptoImportKeyAlgorithm = algorithms[options.algorithm]
-
-    if (!algorithm)
+    }
+    const cfg = getAlgorithm(algName)
+    if (!cfg) {
         throw new Error("algorithm not found")
+    }
+    return [cfg]
+}
 
-    if (!payload.iat)
-        payload.iat = Math.floor(Date.now() / 1000)
+/**
+ * Signs a payload and returns a compact JWT string.
+ */
+export async function sign<Payload = Record<string, unknown>, Header = Record<string, unknown>>(
+    payload: JwtPayload<Payload>,
+    secret: JwtKey | undefined,
+    options: JwtSignOptions<Header> | JwtAlgorithm = "HS256"
+): Promise<string> {
+    if (typeof options !== "string" && (typeof options !== "object" || options === null)) {
+        throw new Error("options must be a string or an object")
+    }
 
-    const partialToken = `${textToBase64Url(JSON.stringify({ ...options.header, alg: options.algorithm }))}.${textToBase64Url(JSON.stringify(payload))}`
+    const opts: JwtSignOptions<Header> = typeof options === "string" ? { algorithm: options } : options
+    const algName = opts.algorithm !== undefined ? opts.algorithm : "HS256"
+    const allowNone = opts.allowNone === true
 
-    if (options.algorithm === "none")
-        return partialToken
+    if (typeof algName !== "string") {
+        throw new Error("options.algorithm must be a string")
+    }
 
-    const key = secret instanceof CryptoKey ? secret : await importKey(secret!, algorithm, ["sign"])
-    const signature = await crypto.subtle.sign(algorithm, key, textToUint8Array(partialToken))
+    const alg = getAlgorithm(algName)
+    if (!alg) {
+        throw new Error("algorithm not found")
+    }
+
+    if (!isPlainObject(payload)) {
+        throw new Error("payload must be a plain object")
+    }
+
+    if (payload.nbf !== undefined && !isNumericDate(payload.nbf)) {
+        throw new Error("payload.nbf must be a finite number")
+    }
+
+    if (payload.exp !== undefined && !isNumericDate(payload.exp)) {
+        throw new Error("payload.exp must be a finite number")
+    }
+
+    if (payload.iat !== undefined && !isNumericDate(payload.iat)) {
+        throw new Error("payload.iat must be a finite number")
+    }
+
+    if (opts.expiresIn !== undefined) {
+        if (!isNumericDate(opts.expiresIn)) {
+            throw new Error("options.expiresIn must be a finite number")
+        }
+        if (payload.exp !== undefined) {
+            throw new Error("Cannot specify both payload.exp and options.expiresIn")
+        }
+    }
+
+    if (opts.notBefore !== undefined) {
+        if (!isNumericDate(opts.notBefore)) {
+            throw new Error("options.notBefore must be a finite number")
+        }
+        if (payload.nbf !== undefined) {
+            throw new Error("Cannot specify both payload.nbf and options.notBefore")
+        }
+    }
+
+    if (alg.family === "none") {
+        if (!allowNone) {
+            throw new Error('Algorithm "none" is disabled by default; set options.allowNone = true to enable it')
+        }
+        if (secret !== undefined) {
+            throw new Error('Algorithm "none" must not be used with a secret')
+        }
+    } else if (secret === undefined || secret === null) {
+        throw new Error("secret must be a string, Uint8Array, ArrayBuffer, JWK, or CryptoKey")
+    }
+
+    if (opts.header !== undefined && !isPlainObject(opts.header)) {
+        throw new Error("options.header must be a plain object")
+    }
+
+    const needNow =
+        (!opts.noTimestamp && payload.iat === undefined) ||
+        opts.expiresIn !== undefined ||
+        opts.notBefore !== undefined
+
+    let finalPayload: Record<string, unknown> = payload
+    if (needNow) {
+        const now = resolveCurrentTimestamp(opts.currentDate)
+        finalPayload = { ...payload }
+        if (!opts.noTimestamp && finalPayload.iat === undefined) {
+            finalPayload.iat = now
+        }
+        if (opts.expiresIn !== undefined) {
+            finalPayload.exp = now + opts.expiresIn
+        }
+        if (opts.notBefore !== undefined) {
+            finalPayload.nbf = now + opts.notBefore
+        }
+    } else if (opts.currentDate !== undefined) {
+        // Still validate currentDate option even if unused
+        resolveCurrentTimestamp(opts.currentDate)
+    }
+
+    const header = {
+        typ: "JWT",
+        ...(opts.header ?? {}),
+        alg: alg.name
+    }
+
+    const partialToken = `${textToBase64Url(JSON.stringify(header))}.${textToBase64Url(JSON.stringify(finalPayload))}`
+
+    if (alg.family === "none") {
+        return `${partialToken}.`
+    }
+
+    const key = await importKey(secret!, alg, "sign")
+    const signature = await crypto.subtle.sign(alg.signVerifyParams!, key, textToUint8Array(partialToken))
 
     return `${partialToken}.${arrayBufferToBase64Url(signature)}`
 }
 
 /**
- * Verifies the integrity of the token and returns a boolean value.
+ * Verifies the signature and claims of a JWT.
  *
- * @param token The token string generated by `sign()`.
- * @param secret The string which was used to sign the payload.
- * @param options The options object or the algorithm.
- * @throws Throws integration errors and if `options.throwError` is set to `true` also throws `INVALID_CLAIM`, `NOT_YET_VALID`, `EXPIRED` or `INVALID_SIGNATURE`.
- * @returns Returns the decoded token or `undefined`.
+ * Always throws on implementation/configuration errors.
+ * On untrusted token verification failure, returns `undefined` by default, or throws `JwtError` when `options.throwError` is `true`.
  */
-export async function verify<Payload = {}, Header = {}>(token: string, secret: string | JsonWebKeyWithKid | CryptoKey | undefined, options: JwtVerifyOptions | JwtAlgorithm = "HS256"): Promise<JwtData<Payload, Header> | undefined> {
-    if (typeof options === "string")
-        options = { algorithm: options }
-    options = { algorithm: "HS256", clockTolerance: 0, throwError: false, ...options }
-
-    if (typeof token !== "string")
+export async function verify<Payload = Record<string, unknown>, Header = Record<string, unknown>>(
+    token: string,
+    secret: JwtVerifyKey | undefined,
+    options: JwtVerifyOptions | JwtAlgorithm = "HS256"
+): Promise<JwtData<Payload, Header> | undefined> {
+    if (typeof token !== "string") {
         throw new Error("token must be a string")
+    }
 
-    if (options.algorithm !== "none" && typeof secret !== "string" && typeof secret !== "object")
-        throw new Error("secret must be a string, a JWK object or a CryptoKey object")
+    if (typeof options !== "string" && (typeof options !== "object" || options === null)) {
+        throw new Error("options must be a string or an object")
+    }
 
-    if (typeof options.algorithm !== "string")
-        throw new Error("options.algorithm must be a string")
+    const opts: JwtVerifyOptions = typeof options === "string" ? { algorithm: options } : options
+    const allowedAlgs = resolveAllowedAlgorithms(opts.algorithm, opts.algorithms)
+    const clockTolerance = opts.clockTolerance !== undefined ? opts.clockTolerance : 0
+    const throwError = opts.throwError === true
+    const allowNone = opts.allowNone === true
 
-    const tokenParts = token.split(".", 3)
+    if (typeof clockTolerance !== "number" || !Number.isFinite(clockTolerance) || clockTolerance < 0) {
+        throw new Error("options.clockTolerance must be a finite non-negative number")
+    }
 
-    if (tokenParts.length < 2)
-        throw new Error("token must consist of 2 or more parts")
+    if (opts.maxTokenAge !== undefined) {
+        if (typeof opts.maxTokenAge !== "number" || !Number.isFinite(opts.maxTokenAge) || opts.maxTokenAge < 0) {
+            throw new Error("options.maxTokenAge must be a finite non-negative number")
+        }
+    }
 
-    const [ tokenHeader, tokenPayload, tokenSignature ] = tokenParts
+    if (opts.maxTokenLength !== undefined) {
+        if (typeof opts.maxTokenLength !== "number" || !Number.isFinite(opts.maxTokenLength) || opts.maxTokenLength <= 0) {
+            throw new Error("options.maxTokenLength must be a finite positive number")
+        }
+    }
 
-    const algorithm: SubtleCryptoImportKeyAlgorithm = algorithms[options.algorithm]
+    const now = resolveCurrentTimestamp(opts.currentDate)
 
-    if (!algorithm)
-        throw new Error("algorithm not found")
+    const hasNone = allowedAlgs.some(a => a.family === "none")
+    const hasSigned = allowedAlgs.some(a => a.family !== "none")
 
-    const decodedToken = decode<Payload, Header>(token)
+    if (hasNone) {
+        if (!allowNone) {
+            throw new Error('Algorithm "none" is disabled by default; set options.allowNone = true to enable it')
+        }
+        if (secret !== undefined) {
+            throw new Error('Algorithm "none" must not be used with a secret')
+        }
+        if (hasSigned) {
+            throw new Error('Algorithm "none" cannot be combined with signed algorithms')
+        }
+    } else if (secret === undefined || secret === null) {
+        throw new Error("secret must be a string, Uint8Array, ArrayBuffer, JWK, JWK Set, CryptoKey, or key resolver")
+    } else if (typeof secret === "string" && secret.length === 0) {
+        throw new Error("secret must not be empty")
+    }
+
+    const isResolver = typeof secret === "function"
+    const isKeySet = isJwks(secret)
+
+    // For a single signed algorithm with a static key, validate/import upfront so configuration errors always throw.
+    const preImportedKey =
+        !isResolver && !isKeySet && allowedAlgs.length === 1 && allowedAlgs[0].family !== "none"
+            ? await importKey(secret as JwtKey, allowedAlgs[0], "verify")
+            : undefined
 
     try {
-        if (decodedToken.header?.alg !== options.algorithm)
-            throw new Error("INVALID_SIGNATURE")
+        if (opts.maxTokenLength !== undefined && token.length > opts.maxTokenLength) {
+            throw new JwtError("INVALID_TOKEN", "Token exceeds maximum allowed length")
+        }
 
-        if (decodedToken.payload) {
-            const now = Math.floor(Date.now() / 1000)
-            const { nbf, exp } = decodedToken.payload
+        const [tokenHeader, tokenPayload, tokenSignature] = splitToken(token)
+        const header = decodeBase64UrlJson<JwtHeader<Header>>(tokenHeader, "INVALID_HEADER")
 
-            if (nbf !== undefined) {
-                if (!isNumericDate(nbf))
-                    throw new Error("INVALID_CLAIM")
+        const headerAlg = header.alg
+        let matchedAlg: AlgorithmConfig | undefined
+        if (typeof headerAlg === "string") {
+            for (let i = 0; i < allowedAlgs.length; i++) {
+                if (allowedAlgs[i].name === headerAlg) {
+                    matchedAlg = allowedAlgs[i]
+                    break
+                }
+            }
+        }
+        if (!matchedAlg) {
+            throw new JwtError("INVALID_SIGNATURE")
+        }
 
-                if (nbf > now && (nbf - now) > (options.clockTolerance ?? 0))
-                    throw new Error("NOT_YET_VALID")
+        validateHeaderClaims(header, opts.typ)
+
+        if (matchedAlg.family === "none") {
+            if (tokenSignature.length !== 0) {
+                throw new JwtError("INVALID_SIGNATURE", "Unsecured JWT must have an empty signature")
+            }
+        } else {
+            if (tokenSignature.length === 0) {
+                throw new JwtError("INVALID_SIGNATURE")
+            }
+            const signatureBytes = base64UrlToUint8Array(tokenSignature)
+            const signingInput = textToUint8Array(token.slice(0, tokenHeader.length + 1 + tokenPayload.length))
+
+            let resolvedSecret: JwtKey | JwtJwks
+            if (isResolver) {
+                const resolved = await (secret as JwtKeyResolver)(header as JwtHeader<Record<string, unknown>>, token)
+                if (resolved === null || resolved === undefined) {
+                    throw new JwtError("KEY_NOT_FOUND", "Key resolver returned no key")
+                }
+                resolvedSecret = resolved
+            } else {
+                resolvedSecret = secret as JwtKey | JwtJwks
             }
 
-            if (exp !== undefined) {
-                if (!isNumericDate(exp))
-                    throw new Error("INVALID_CLAIM")
+            let isValid = false
+            if (isJwks(resolvedSecret)) {
+                const candidates = selectJwksCandidates(resolvedSecret, matchedAlg, header.kid)
+                for (let i = 0; i < candidates.length; i++) {
+                    const candidateKey = await importKey(candidates[i], matchedAlg, "verify")
+                    if (await crypto.subtle.verify(matchedAlg.signVerifyParams!, candidateKey, signatureBytes, signingInput)) {
+                        isValid = true
+                        break
+                    }
+                }
+            } else {
+                const key = preImportedKey ?? (await importKey(resolvedSecret, matchedAlg, "verify"))
+                isValid = await crypto.subtle.verify(matchedAlg.signVerifyParams!, key, signatureBytes, signingInput)
+            }
 
-                if ((now - exp) >= (options.clockTolerance ?? 0))
-                    throw new Error("EXPIRED")
+            if (!isValid) {
+                throw new JwtError("INVALID_SIGNATURE")
             }
         }
 
-        if (algorithm.name === "none")
-            return decodedToken
+        const payload = decodeBase64UrlJson<JwtPayload<Payload>>(tokenPayload, "INVALID_PAYLOAD")
+        validatePayloadClaims(payload, {
+            now,
+            clockTolerance,
+            iss: opts.iss,
+            sub: opts.sub,
+            aud: opts.aud,
+            jti: opts.jti,
+            requireExp: opts.requireExp,
+            maxTokenAge: opts.maxTokenAge
+        })
 
-        const key = secret instanceof CryptoKey ? secret : await importKey(secret!, algorithm, ["verify"])
-
-        if (!await crypto.subtle.verify(algorithm, key, base64UrlToUint8Array(tokenSignature), textToUint8Array(`${tokenHeader}.${tokenPayload}`)))
-            throw new Error("INVALID_SIGNATURE")
-
-        return decodedToken
-    } catch(err) {
-        if (options.throwError)
+        return { header, payload }
+    } catch (err) {
+        if (!(err instanceof JwtError)) {
             throw err
-        return
+        }
+        if (throwError) {
+            throw err
+        }
+        return undefined
     }
 }
 
 /**
- * Returns the payload **without** verifying the integrity of the token. Please use `verify()` first to keep your application secure!
- *
- * @param token The token string generated by `sign()`.
- * @returns Returns an `object` containing `header` and `payload`.
+ * Decodes a JWT header and payload **without** verifying the signature.
+ * Always use `verify()` before trusting token contents.
  */
-export function decode<Payload = {}, Header = {}>(token: string): JwtData<Payload, Header> {
+export function decode<Payload = Record<string, unknown>, Header = Record<string, unknown>>(
+    token: string
+): JwtData<Payload, Header> {
+    if (typeof token !== "string") {
+        throw new Error("token must be a string")
+    }
+    const [tokenHeader, tokenPayload] = splitToken(token)
     return {
-        header: decodePayload<JwtHeader<Header>>(token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/")),
-        payload: decodePayload<JwtPayload<Payload>>(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))
+        header: decodeBase64UrlJson<JwtHeader<Header>>(tokenHeader, "INVALID_HEADER"),
+        payload: decodeBase64UrlJson<JwtPayload<Payload>>(tokenPayload, "INVALID_PAYLOAD")
     }
 }
 
 export default {
     sign,
     verify,
-    decode
+    decode,
+    importKey,
+    JwtError
 }
